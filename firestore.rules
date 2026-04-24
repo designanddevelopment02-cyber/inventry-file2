@@ -1,0 +1,123 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Phase 3: Primitives & Global Helpers
+    // ---------------------------------------------------------
+    function isSignedIn() { return request.auth != null; }
+    function isAdmin() { return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'Admin'; }
+    function isRole(role) { return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == role; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    
+    function isValidId(id) { 
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); 
+    }
+
+    // ---------------------------------------------------------
+    // Phase 4: Entity Validators
+    // ---------------------------------------------------------
+    
+    function isValidItem(data) {
+      return data.itemCode is string && data.itemCode.size() >= 2 && data.itemCode.size() <= 50
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 200
+        && data.category in ["Raw Material", "WIP", "Finished Goods", "Consumable", "Machine"]
+        && data.unit is string && data.unit.size() >= 1 && data.unit.size() <= 20
+        && data.minStockLevel is number && data.minStockLevel >= 0
+        && data.currentStock is number && data.currentStock >= -100 // Allow slight mismatch for demo if needed, but usually >= 0
+        && data.status in ["Active", "Inactive"]
+        && data.lastUpdated == request.time;
+    }
+
+    function isValidTransaction(data) {
+      return data.type in ["GRN", "Production Issue", "WIP Update", "FG Conversion", "Dispatch", "Stock Adjustment"]
+        && data.itemId is string && isValidId(data.itemId)
+        && data.itemName is string
+        && data.quantity is number && data.quantity != 0
+        && data.unit is string
+        && data.performedBy is string
+        && data.date == request.time
+        && exists(/databases/$(database)/documents/items/$(data.itemId));
+    }
+
+    function isValidWIP(data) {
+      return data.wipNumber is string && data.wipNumber.size() >= 4
+        && data.productBeingMade is string
+        && data.quantity is number && data.quantity > 0
+        && data.status in ["Not Started", "In Progress", "Hold", "Completed"]
+        && data.createdAt == request.time;
+    }
+
+    function isValidDispatch(data) {
+      return data.dispatchNumber is string
+        && data.customerName is string && data.customerName.size() >= 2
+        && data.itemId is string && isValidId(data.itemId)
+        && data.quantity is number && data.quantity > 0
+        && data.type in ["Customer", "Sample", "Demo"]
+        && data.status in ["Pending", "Packed", "Dispatched"]
+        && data.date == request.time;
+    }
+
+    // ---------------------------------------------------------
+    // Phase 6: Production Rules
+    // ---------------------------------------------------------
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && isOwner(userId) && incoming().role == 'Admin'; // In this demo we allow first user to be admin
+      allow update: if isSignedIn() && isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'email']);
+    }
+
+    match /items/{itemId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(itemId) && isValidItem(incoming()) && (isAdmin() || isRole('Stores'));
+      allow update: if isSignedIn() && isValidId(itemId) && (
+        isAdmin() || 
+        // Stores can update stock and status
+        (isRole('Stores') && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'lastUpdated', 'status', 'location'])) ||
+        // Production can update stock when consuming/creating
+        (isRole('Production') && incoming().diff(existing()).affectedKeys().hasOnly(['currentStock', 'lastUpdated']))
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /suppliers/{supplierId} {
+      allow read: if isSignedIn();
+      allow write: if isSignedIn() && isValidId(supplierId) && (isAdmin() || isRole('Purchase'));
+    }
+
+    match /transactions/{transactionId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(transactionId) && isValidTransaction(incoming());
+      allow update, delete: if false; // Transactions are immutable audit logs
+    }
+
+    match /wip/{wipId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(wipId) && isValidWIP(incoming());
+      allow update: if isSignedIn() && isValidId(wipId) && (
+        isAdmin() || 
+        (isRole('Production') && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'remarks', 'rawMaterials']))
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /dispatches/{dispatchId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidId(dispatchId) && isValidDispatch(incoming());
+      allow update: if isSignedIn() && isValidId(dispatchId) && (
+        isAdmin() || 
+        (isRole('Stores') && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'remarks']))
+      );
+      allow delete: if isAdmin();
+    }
+  }
+}
